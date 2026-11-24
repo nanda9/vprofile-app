@@ -1,0 +1,140 @@
+name: CI/CD
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-sonar:
+    name: Build, test, and SonarQube
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: pom.xml
+
+      - name: Cache SonarQube packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.sonar/cache
+          key: sonar-${{ runner.os }}-${{ hashFiles('pom.xml', 'sonar-project.properties') }}
+          restore-keys: |
+            sonar-${{ runner.os }}-
+
+      - name: Build
+        id: build
+        run: mvn -B clean package -DskipTests
+
+      - name: Run unit tests
+        run: mvn -B test
+
+      - name: Run Checkstyle report
+        if: always() && steps.build.outcome == 'success'
+        run: >-
+          mvn -B
+          org.apache.maven.plugins:maven-checkstyle-plugin:3.6.0:checkstyle
+
+      - name: SonarQube scan
+        id: sonar-scan
+        if: always() && steps.build.outcome == 'success'
+        uses: sonarsource/sonarqube-scan-action@v2
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+
+      - name: Check SonarQube quality gate
+        if: always() && steps.sonar-scan.outcome == 'success'
+        uses: sonarsource/sonarqube-quality-gate-action@v1.1.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+
+  docker-build-push:
+    name: Build and push Docker image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.image.outputs.image_tag }}
+      ecr_registry: ${{ steps.login-ecr.outputs.registry }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        id: image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build \
+            --file Docker-files/app/multistage/Dockerfile \
+            --tag "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
+            --tag "$ECR_REGISTRY/$ECR_REPOSITORY:latest" \
+            .
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
+          echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+
+  update-helm:
+    name: Update Helm values
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: docker-build-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out Helm repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/${{ vars.HELM_REPO_NAME }}
+          token: ${{ secrets.GITOPS_PAT }}
+          path: helm-repo
+
+      - name: Update image and tag
+        uses: mikefarah/yq@v4.44.3
+        env:
+          ECR_IMAGE: ${{ needs.docker-build-push.outputs.ecr_registry }}/${{ vars.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ needs.docker-build-push.outputs.image_tag }}
+        with:
+          cmd: >-
+            yq -i '.app.image = strenv(ECR_IMAGE) | .app.tag = strenv(IMAGE_TAG)'
+            helm-repo/helm/vprofile/values.yaml
+
+      - name: Commit and push Helm update
+        working-directory: helm-repo
+        env:
+          HELM_REPO_USER: ${{ secrets.HELM_REPO_USER }}
+          IMAGE_TAG: ${{ needs.docker-build-push.outputs.image_tag }}
+        run: |
+          git config user.name "$HELM_REPO_USER"
+          git config user.email "$HELM_REPO_USER@users.noreply.github.com"
+          if ! git diff --quiet -- helm/vprofile/values.yaml; then
+            git add helm/vprofile/values.yaml
+            git commit -m "Update vprofile image to $IMAGE_TAG"
+            git push
+          fi
