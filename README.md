@@ -1,5 +1,5 @@
 # VProfile Application
-Test Helm PR
+Test feature-x branch
 VProfile is a Java 17 Maven web application built with Spring MVC and deployed as a WAR on Apache Tomcat 10. It provides account registration and profile management, with MySQL, Memcached, RabbitMQ, and Elasticsearch integrations.
 
 ## Technology stack
