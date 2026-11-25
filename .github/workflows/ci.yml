@@ -125,16 +125,44 @@ jobs:
             yq -i '.app.image = strenv(ECR_IMAGE) | .app.tag = strenv(IMAGE_TAG)'
             helm-repo/helm/vprofile/values.yaml
 
-      - name: Commit and push Helm update
+      - name: Create pull request for Helm update
         working-directory: helm-repo
         env:
+          GH_TOKEN: ${{ secrets.GITOPS_PAT }}
+          HELM_REPOSITORY: ${{ github.repository_owner }}/${{ vars.HELM_REPO_NAME }}
           HELM_REPO_USER: ${{ secrets.HELM_REPO_USER }}
           IMAGE_TAG: ${{ needs.docker-build-push.outputs.image_tag }}
+          PR_BRANCH: automation/update-vprofile-image
         run: |
           git config user.name "$HELM_REPO_USER"
           git config user.email "$HELM_REPO_USER@users.noreply.github.com"
-          if ! git diff --quiet -- helm/vprofile/values.yaml; then
-            git add helm/vprofile/values.yaml
-            git commit -m "Update vprofile image to $IMAGE_TAG"
-            git push
+          if git diff --quiet -- helm/vprofile/values.yaml; then
+            echo "Helm values already point to image $IMAGE_TAG"
+            exit 0
+          fi
+
+          git checkout -B "$PR_BRANCH"
+          git add helm/vprofile/values.yaml
+          git commit -m "Update vprofile image to $IMAGE_TAG"
+          git push --force origin "$PR_BRANCH"
+
+          base_branch="$(gh repo view "$HELM_REPOSITORY" --json defaultBranchRef --jq '.defaultBranchRef.name')"
+          pr_number="$(gh pr list \
+            --repo "$HELM_REPOSITORY" \
+            --state open \
+            --head "$PR_BRANCH" \
+            --json number \
+            --jq '.[0].number // empty')"
+          if [ -n "$pr_number" ]; then
+            gh pr edit "$pr_number" \
+              --repo "$HELM_REPOSITORY" \
+              --title "Update vprofile image to $IMAGE_TAG" \
+              --body "Updates the VProfile image to \`$IMAGE_TAG\`."
+          else
+            gh pr create \
+              --repo "$HELM_REPOSITORY" \
+              --base "$base_branch" \
+              --head "$PR_BRANCH" \
+              --title "Update vprofile image to $IMAGE_TAG" \
+              --body "Updates the VProfile image to \`$IMAGE_TAG\`."
           fi

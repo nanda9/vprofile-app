@@ -82,7 +82,7 @@ The container serves the application on port `8080`.
 The workflow in `.github/workflows/ci.yml` performs two separate flows:
 
 - Pull requests to `main`: Maven build and tests, Checkstyle, SonarQube scan, and quality gate check.
-- Pushes to `main`: builds and pushes a Docker image to Amazon ECR, then updates a Helm repository image tag.
+- Pushes to `main`: builds and pushes a Docker image to Amazon ECR, then opens or updates a pull request in the Helm repository with the new image tag.
 
 Configure these GitHub repository or environment values before running the workflow:
 
@@ -95,7 +95,7 @@ Configure these GitHub repository or environment values before running the workf
 | `AWS_REGION` | Variable | AWS region |
 | `ECR_REPOSITORY` | Variable | Amazon ECR repository name |
 | `HELM_REPO_NAME` | Variable | Helm repository name |
-| `GITOPS_PAT` | Secret | Helm repository push authentication |
+| `GITOPS_PAT` | Secret | Helm repository checkout and pull-request authentication |
 | `HELM_REPO_USER` | Secret or variable | Git identity used by the Helm update commit |
 
 ## Project structure
