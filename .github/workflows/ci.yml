@@ -1,3 +1,4 @@
+
 name: CI/CD
 
 on:
@@ -12,10 +13,14 @@ permissions:
   contents: read
 
 jobs:
+  # ==========================================
+  # BUILD, TEST AND SONARQUBE (PULL REQUEST)
+  # ==========================================
   build-and-sonar:
     name: Build, test, and SonarQube
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -64,13 +69,18 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
 
+  # ==========================================
+  # BUILD AND PUSH DOCKER IMAGE TO AWS ECR
+  # ==========================================
   docker-build-push:
     name: Build and push Docker image
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+
     outputs:
       image_tag: ${{ steps.image.outputs.image_tag }}
       ecr_registry: ${{ steps.login-ecr.outputs.registry }}
+
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -98,15 +108,21 @@ jobs:
             --tag "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
             --tag "$ECR_REGISTRY/$ECR_REPOSITORY:latest" \
             .
+
           docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
           docker push "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
+
           echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
 
+  # ==========================================
+  # UPDATE HELM VALUES IN GITOPS REPOSITORY
+  # ==========================================
   update-helm:
     name: Update Helm values
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: docker-build-push
     runs-on: ubuntu-latest
+
     steps:
       - name: Check out Helm repository
         uses: actions/checkout@v4
@@ -136,6 +152,7 @@ jobs:
         run: |
           git config user.name "$HELM_REPO_USER"
           git config user.email "$HELM_REPO_USER@users.noreply.github.com"
+
           if git diff --quiet -- helm/vprofile/values.yaml; then
             echo "Helm values already point to image $IMAGE_TAG"
             exit 0
@@ -146,13 +163,17 @@ jobs:
           git commit -m "Update vprofile image to $IMAGE_TAG"
           git push --force origin "$PR_BRANCH"
 
-          base_branch="$(gh repo view "$HELM_REPOSITORY" --json defaultBranchRef --jq '.defaultBranchRef.name')"
+          base_branch="$(gh repo view "$HELM_REPOSITORY" \
+            --json defaultBranchRef \
+            --jq '.defaultBranchRef.name')"
+
           pr_number="$(gh pr list \
             --repo "$HELM_REPOSITORY" \
             --state open \
             --head "$PR_BRANCH" \
             --json number \
             --jq '.[0].number // empty')"
+
           if [ -n "$pr_number" ]; then
             gh pr edit "$pr_number" \
               --repo "$HELM_REPOSITORY" \
@@ -166,3 +187,27 @@ jobs:
               --title "Update vprofile image to $IMAGE_TAG" \
               --body "Updates the VProfile image to \`$IMAGE_TAG\`."
           fi
+
+  # ==========================================
+  # SLACK NOTIFICATION
+  # ==========================================
+  slack-notification:
+    name: Slack Notification
+    if: always()
+    needs:
+      - build-and-sonar
+      - docker-build-push
+      - update-helm
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Send Slack Notification
+        uses: slackapi/slack-github-action@v2.1.1
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK }}
+          webhook-type: incoming-webhook
+          payload: |
+            {
+              "text": "*CI/CD Pipeline Notification*\n\nRepository: ${{ github.repository }}\nWorkflow: ${{ github.workflow }}\nBranch: ${{ github.ref_name }}\nEvent: ${{ github.event_name }}\nStatus: ${{ contains(needs.*.result, 'failure') && 'FAILED' || contains(needs.*.result, 'cancelled') && 'CANCELLED' || 'SUCCESS' }}\nTriggered by: ${{ github.actor }}\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View GitHub Actions Run>"
+            }
